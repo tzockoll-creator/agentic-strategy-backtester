@@ -1,10 +1,10 @@
 """Historical market data loader using yfinance."""
 
 import os
-import pandas as pd
+import re
+from pathlib import Path
 from typing import List, Optional
-from datetime import datetime
-import pickle
+import pandas as pd
 
 try:
     import yfinance as yf
@@ -13,9 +13,12 @@ except ImportError:
     YFINANCE_AVAILABLE = False
     yf = None
 
+_TICKER_RE = re.compile(r"^[A-Za-z0-9._^=-]{1,20}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 
 class HistoricalDataLoader:
-    """Downloads and caches historical market data."""
+    """Downloads and caches historical market data safely (JSON, no pickle)."""
 
     def __init__(self, cache_dir: str = ".cache/market_data"):
         """
@@ -24,32 +27,53 @@ class HistoricalDataLoader:
         Args:
             cache_dir: Directory for caching downloaded data
         """
-        self.cache_dir = cache_dir
-        os.makedirs(cache_dir, exist_ok=True)
+        self.cache_dir = str(Path(cache_dir).resolve())
+        os.makedirs(self.cache_dir, exist_ok=True)
 
-    def _get_cache_path(self, ticker: str, start_date: str, end_date: str) -> str:
-        """Generate cache file path for a ticker and date range."""
-        filename = f"{ticker}_{start_date}_{end_date}.pkl"
-        return os.path.join(self.cache_dir, filename)
+    @staticmethod
+    def _validate_ticker(ticker: str) -> str:
+        clean = str(ticker).strip().upper()
+        if not _TICKER_RE.match(clean):
+            raise ValueError(f"Invalid ticker symbol: {ticker!r}")
+        return clean
+
+    @staticmethod
+    def _validate_date(date_str: str) -> str:
+        clean = str(date_str).strip()
+        if not _DATE_RE.match(clean):
+            raise ValueError(f"Invalid date format (expected YYYY-MM-DD): {date_str!r}")
+        return clean
+
+    def _get_cache_path(self, ticker: str, start_date: str, end_date: str) -> Path:
+        """Generate traversal-safe cache file path for a ticker and date range."""
+        safe_ticker = self._validate_ticker(ticker)
+        safe_start = self._validate_date(start_date)
+        safe_end = self._validate_date(end_date)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{safe_ticker}_{safe_start}_{safe_end}.json")
+        cache_root = Path(self.cache_dir).resolve()
+        candidate = (cache_root / safe_name).resolve()
+        if not candidate.is_relative_to(cache_root):
+            raise ValueError("Invalid cache path detected")
+        return candidate
 
     def _load_from_cache(self, ticker: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
-        """Load data from cache if available."""
+        """Load data from safe JSON cache if available."""
         cache_path = self._get_cache_path(ticker, start_date, end_date)
-        if os.path.exists(cache_path):
+        if cache_path.is_file():
             try:
-                with open(cache_path, "rb") as f:
-                    return pickle.load(f)
+                df = pd.read_json(cache_path, orient="split")
+                df.index = pd.to_datetime(df.index)
+                return df
             except Exception as e:
                 print(f"Warning: Failed to load cache for {ticker}: {e}")
                 return None
         return None
 
     def _save_to_cache(self, data: pd.DataFrame, ticker: str, start_date: str, end_date: str):
-        """Save data to cache."""
+        """Save data to safe JSON cache (avoids arbitrary code execution risks of pickle)."""
         cache_path = self._get_cache_path(ticker, start_date, end_date)
         try:
-            with open(cache_path, "wb") as f:
-                pickle.dump(data, f)
+            data.to_json(cache_path, orient="split", date_format="iso")
         except Exception as e:
             print(f"Warning: Failed to save cache for {ticker}: {e}")
 
@@ -72,12 +96,16 @@ class HistoricalDataLoader:
         Returns:
             DataFrame with MultiIndex columns (ticker, field)
         """
+        safe_start = self._validate_date(start_date)
+        safe_end = self._validate_date(end_date)
         all_data = {}
 
-        for ticker in tickers:
+        for raw_ticker in tickers:
+            ticker = self._validate_ticker(raw_ticker)
+
             # Try to load from cache first
             if use_cache:
-                cached_data = self._load_from_cache(ticker, start_date, end_date)
+                cached_data = self._load_from_cache(ticker, safe_start, safe_end)
                 if cached_data is not None:
                     all_data[ticker] = cached_data
                     print(f"Loaded {ticker} from cache")
@@ -89,10 +117,10 @@ class HistoricalDataLoader:
                     "yfinance is not installed. Please install it with: pip install yfinance"
                 )
 
-            print(f"Downloading {ticker} from {start_date} to {end_date}...")
+            print(f"Downloading {ticker} from {safe_start} to {safe_end}...")
             try:
                 ticker_obj = yf.Ticker(ticker)
-                data = ticker_obj.history(start=start_date, end=end_date)
+                data = ticker_obj.history(start=safe_start, end=safe_end)
 
                 if data.empty:
                     print(f"Warning: No data returned for {ticker}")
@@ -100,7 +128,7 @@ class HistoricalDataLoader:
 
                 # Save to cache
                 if use_cache:
-                    self._save_to_cache(data, ticker, start_date, end_date)
+                    self._save_to_cache(data, ticker, safe_start, safe_end)
 
                 all_data[ticker] = data
 
@@ -128,33 +156,14 @@ class HistoricalDataLoader:
         ticker: str,
         price_type: str = "Close",
     ) -> pd.Series:
-        """
-        Extract a specific price series for a ticker.
-
-        Args:
-            data: Combined DataFrame from load_data()
-            ticker: Ticker symbol
-            price_type: Type of price (Open, High, Low, Close, Adj Close)
-
-        Returns:
-            Series of prices
-        """
+        """Extract a specific price series for a ticker."""
         try:
             return data[ticker][price_type]
         except KeyError:
             raise ValueError(f"No {price_type} data found for {ticker}")
 
     def get_ohlcv(self, data: pd.DataFrame, ticker: str) -> pd.DataFrame:
-        """
-        Get OHLCV data for a specific ticker.
-
-        Args:
-            data: Combined DataFrame from load_data()
-            ticker: Ticker symbol
-
-        Returns:
-            DataFrame with OHLCV columns
-        """
+        """Get OHLCV data for a specific ticker."""
         try:
             return data[ticker][["Open", "High", "Low", "Close", "Volume"]]
         except KeyError:
@@ -167,17 +176,15 @@ class HistoricalDataLoader:
         Args:
             ticker: If specified, clear only this ticker's cache. Otherwise clear all.
         """
+        cache_root = Path(self.cache_dir).resolve()
         if ticker:
-            # Clear specific ticker
-            for filename in os.listdir(self.cache_dir):
-                if filename.startswith(f"{ticker}_"):
-                    filepath = os.path.join(self.cache_dir, filename)
-                    os.remove(filepath)
-                    print(f"Cleared cache for {ticker}")
+            safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", self._validate_ticker(ticker))
+            for entry in cache_root.iterdir():
+                if entry.is_file() and entry.name.startswith(f"{safe_ticker}_"):
+                    entry.unlink()
+                    print(f"Cleared cache for {safe_ticker}")
         else:
-            # Clear all cache
-            for filename in os.listdir(self.cache_dir):
-                filepath = os.path.join(self.cache_dir, filename)
-                if os.path.isfile(filepath):
-                    os.remove(filepath)
+            for entry in cache_root.iterdir():
+                if entry.is_file():
+                    entry.unlink()
             print("Cleared all cache")
